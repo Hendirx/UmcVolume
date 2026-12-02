@@ -1,6 +1,6 @@
 ; Inno Setup 6 script - build with:  .\build.ps1 -Installer
 #define AppName "UmcVolume"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExe "UmcVolume.exe"
 
 [Setup]

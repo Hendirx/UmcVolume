@@ -9,11 +9,15 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyTitle("UmcVolume")]
 
 namespace UmcVolume
 {
@@ -24,8 +28,15 @@ namespace UmcVolume
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDeviceEnumerator
     {
-        void EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        void EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
         [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        void GetCount(out uint count);
+        void Item(uint index, out IMMDevice device);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -116,6 +127,28 @@ namespace UmcVolume
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     }
 
+    // ---------------------------------------------------------------- Log (%APPDATA%\UmcVolume\log.txt)
+    static class Log
+    {
+        static string FilePath { get { return Path.Combine(State.Dir, "log.txt"); } }
+
+        public static void Write(string msg)
+        {
+            try
+            {
+                Directory.CreateDirectory(State.Dir);
+                var fi = new FileInfo(FilePath);
+                if (fi.Exists && fi.Length > 256 * 1024) // keep it small: drop the older half
+                {
+                    var lines = File.ReadAllLines(FilePath);
+                    File.WriteAllLines(FilePath, lines.Skip(lines.Length / 2));
+                }
+                File.AppendAllText(FilePath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
     // ---------------------------------------------------------------- Settings / state file
     class State
     {
@@ -187,6 +220,9 @@ namespace UmcVolume
         bool dirty; DateTime dirtyAt;
 
         public bool Active { get { return endpoint != null; } }
+        // Volume keys are only ours while the managed device is also the default output.
+        public bool IsDefault { get; private set; }
+        DateTime lastScan = DateTime.MinValue;
 
         public Engine(State s)
         {
@@ -202,17 +238,59 @@ namespace UmcVolume
 
         public float DbNow { get { return S.Master <= 0.0005f ? float.NegativeInfinity : -S.RangeDb * (1f - S.Master); } }
 
-        // Re-resolve the default output device; returns true if it changed.
+        string DefaultId()
+        {
+            IMMDevice d; string id = null;
+            if (enumerator.GetDefaultAudioEndpoint(0, 0, out d) == 0 && d != null) { d.GetId(out id); Marshal.ReleaseComObject(d); }
+            return id;
+        }
+
+        // Find the active output whose name matches, whether or not it's the default.
+        // Plugging the interface back in can give it a new endpoint id, and Windows doesn't
+        // always make it the default again, so we look it up by name.
+        IMMDevice FindMatchingDevice(out string id, out string name)
+        {
+            id = null; name = "";
+            IMMDeviceCollection col; enumerator.EnumAudioEndpoints(0, 1 /* ACTIVE */, out col);
+            uint n; col.GetCount(out n);
+            string defId = DefaultId();
+            IMMDevice best = null;
+            for (uint i = 0; i < n; i++)
+            {
+                IMMDevice d; col.Item(i, out d);
+                string nm = FriendlyName(d);
+                if (nm.IndexOf(S.DeviceMatch, StringComparison.OrdinalIgnoreCase) < 0) { Marshal.ReleaseComObject(d); continue; }
+                string did; d.GetId(out did);
+                bool better = best == null || did == defId; // prefer the default if several match
+                if (better)
+                {
+                    if (best != null) Marshal.ReleaseComObject(best);
+                    best = d; id = did; name = nm;
+                }
+                else Marshal.ReleaseComObject(d);
+            }
+            Marshal.ReleaseComObject(col);
+            return best;
+        }
+
+        // Re-resolve the managed device (rescans once a second); returns true if it changed.
         bool RefreshDevice()
         {
-            IMMDevice d;
-            if (enumerator.GetDefaultAudioEndpoint(0, 0, out d) != 0 || d == null) { Detach(); return false; }
-            string id; d.GetId(out id);
-            if (id == deviceId) return false;
+            IsDefault = deviceId != null && deviceId == DefaultId();
+            if ((DateTime.Now - lastScan).TotalMilliseconds < 1000) return false;
+            lastScan = DateTime.Now;
 
+            string id, name;
+            IMMDevice d = FindMatchingDevice(out id, out name);
+            if (id == deviceId) { if (d != null) Marshal.ReleaseComObject(d); return false; }
+
+            if (deviceId != null) Log.Write("Device gone or changed: " + DeviceName);
             Detach();
-            deviceId = id; device = d; DeviceName = FriendlyName(d);
-            if (DeviceName.IndexOf(S.DeviceMatch, StringComparison.OrdinalIgnoreCase) < 0) return true; // not ours: stay idle
+            if (d == null) return true; // nothing to manage: idle until it's plugged in
+
+            deviceId = id; device = d; DeviceName = name;
+            IsDefault = id == DefaultId();
+            Log.Write("Managing: " + name + (IsDefault ? " (default output)" : " (not default output)"));
 
             object o;
             Guid iidEp = typeof(IAudioEndpointVolume).GUID;
@@ -236,7 +314,7 @@ namespace UmcVolume
                 try { Guid c = Ctx; endpoint.SetMasterVolumeLevelScalar(Clamp01(S.Master), ref c); } catch { }
             }
             endpoint = null; sessions = null; device = null; deviceId = null; DeviceName = "";
-            lastSet.Clear(); appliedGain = -1f;
+            lastSet.Clear(); appliedGain = -1f; IsDefault = false;
         }
 
         static string FriendlyName(IMMDevice d)
@@ -283,7 +361,12 @@ namespace UmcVolume
 
                 ApplySessions();
             }
-            catch { Detach(); }
+            catch (Exception ex)
+            {
+                // Usually the device was unplugged mid-call; the next scan picks it up again.
+                Log.Write("Tick error (" + DeviceName + "): " + ex.GetType().Name + ": " + ex.Message);
+                Detach(); lastScan = DateTime.MinValue;
+            }
 
             if (dirty && (DateTime.Now - dirtyAt).TotalSeconds > 2) { S.Save(); dirty = false; }
             return changedOutside;
@@ -383,7 +466,8 @@ namespace UmcVolume
             string name = FriendlyName(d);
             if (name.Length == 0) return false;
             S.DeviceMatch = name;
-            Detach();
+            Log.Write("Device match set to: " + name);
+            Detach(); lastScan = DateTime.MinValue;
             S.Save();
             Tick();
             return true;
@@ -556,7 +640,9 @@ namespace UmcVolume
             menu.Items.Add(new ToolStripSeparator());
             menu.Opening += delegate
             {
-                managingItem.Text = engine.Active ? "Managing: " + engine.DeviceName : "Idle (looking for \"" + engine.S.DeviceMatch + "\")";
+                managingItem.Text = engine.Active
+                    ? "Managing: " + engine.DeviceName + (engine.IsDefault ? "" : " (not default)")
+                    : "Waiting for a \"" + engine.S.DeviceMatch + "\" device to connect";
             };
             menu.Items.Add("Volume slider...", null, delegate { ShowPopup(); });
             menu.Items.Add("Open settings file", null, delegate { engine.S.Save(); Process.Start("notepad.exe", "\"" + State.FilePath + "\""); });
@@ -587,7 +673,7 @@ namespace UmcVolume
         // Swallow the keyboard volume keys while the UMC is the default output and step our master instead.
         IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && engine.Active)
+            if (nCode >= 0 && engine.Active && engine.IsDefault)
             {
                 int vk = Marshal.ReadInt32(lParam);
                 if (vk == 0xAF || vk == 0xAE) // VK_VOLUME_UP / VK_VOLUME_DOWN
@@ -595,10 +681,15 @@ namespace UmcVolume
                     int msg = wParam.ToInt32();
                     if (msg == 0x100 || msg == 0x104) // WM_KEYDOWN / WM_SYSKEYDOWN
                     {
-                        float step = engine.S.Step * (vk == 0xAF ? 1 : -1);
-                        float m = (float)Math.Round((engine.S.Master + step) / engine.S.Step) * engine.S.Step;
-                        engine.SetMaster(m);
-                        UpdateLabels(); osd.Flash(engine.S.Master, engine.DbNow);
+                        // An exception escaping a native callback would kill the process outright.
+                        try
+                        {
+                            float step = engine.S.Step * (vk == 0xAF ? 1 : -1);
+                            float m = (float)Math.Round((engine.S.Master + step) / engine.S.Step) * engine.S.Step;
+                            engine.SetMaster(m);
+                            UpdateLabels(); osd.Flash(engine.S.Master, engine.DbNow);
+                        }
+                        catch (Exception ex) { Log.Write("Key error: " + ex.Message); }
                     }
                     return (IntPtr)1;
                 }
@@ -615,7 +706,7 @@ namespace UmcVolume
         void UpdateLabels()
         {
             string l1, l2;
-            if (!engine.Active) { l1 = "Idle"; l2 = "Default output is not a '" + engine.S.DeviceMatch + "' device"; }
+            if (!engine.Active) { l1 = "Waiting"; l2 = "No '" + engine.S.DeviceMatch + "' device connected"; }
             else
             {
                 l1 = engine.S.Master <= 0.0005f ? "Muted" : string.Format("{0:0}%     {1:0.0} dB", engine.S.Master * 100, engine.DbNow);
@@ -667,6 +758,7 @@ namespace UmcVolume
 
         protected override void ExitThreadCore()
         {
+            Log.Write("Exiting (Exit menu, --exit, or Windows shutting down)");
             timer.Stop();
             if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
             engine.Shutdown();
@@ -702,6 +794,12 @@ namespace UmcVolume
             {
                 if (!created) return;
                 try { Native.SetProcessDPIAware(); } catch { } // sharp text instead of bitmap-stretched
+                Log.Write("Started v" + typeof(Program).Assembly.GetName().Version + " from " + Application.ExecutablePath);
+                // Never die silently: log anything unexpected and keep running where possible.
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += (s, e) => Log.Write("UI error: " + e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (s, e) => Log.Write("FATAL: " + e.ExceptionObject);
+                SystemEvents.SessionEnding += (s, e) => Log.Write("Windows session ending (" + e.Reason + ")");
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new App());

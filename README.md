@@ -35,8 +35,11 @@ percent, but per-app volumes in *Settings → System → Sound → Volume mixer*
   tray tooltip and the on-screen bar.
 - **Per-app levels** you set in the Volume Mixer are kept, relative to the master.
 - **ASIO / exclusive-mode apps (DAWs) are untouched.** They bypass the Windows mixer.
-- If you switch your default output to a different device, it goes idle and hands that
-  device back to Windows.
+- **Unplug / replug friendly:** it finds your interface by name whenever it's connected, even
+  if Windows gives it a new ID or doesn't make it the default again, and takes over within
+  about a second. While it's unplugged, it waits.
+- The volume keys control it only while it's the default output. Otherwise they work
+  normally on whatever device you're using.
 
 ## Install
 
@@ -73,6 +76,11 @@ app is closed:
   device stays at 100 %. Starting it again picks up where it left off. *Exit* (and
   uninstalling) puts everything back.
 - It swallows the volume keys only while the managed device is the default output.
+
+## Troubleshooting
+
+`%APPDATA%\UmcVolume\log.txt` records when it starts and exits, device connects and
+disconnects, and any errors. Check it first if it ever stops managing your interface.
 
 ## Build from source
 
