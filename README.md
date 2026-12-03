@@ -82,6 +82,12 @@ app is closed:
 `%APPDATA%\UmcVolume\log.txt` records when it starts and exits, device connects and
 disconnects, and any errors. Check it first if it ever stops managing your interface.
 
+**Start with Windows** uses a per-user Task Scheduler task called `UmcVolume`, triggered
+when you sign in. It needs no admin rights. Versions before 1.2 used the `HKCU\...\Run`
+key, which Windows was seen skipping at sign-in without logging a reason; upgrading moves
+you to the task automatically. If it doesn't start at sign-in, check that the task exists
+(`schtasks /query /tn UmcVolume`) or toggle *Start with Windows* off and on in the tray menu.
+
 ## Build from source
 
 No SDK needed. It uses the .NET Framework 4 C# compiler that ships with Windows.

@@ -16,7 +16,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0")]
 [assembly: System.Reflection.AssemblyTitle("UmcVolume")]
 
 namespace UmcVolume
@@ -146,6 +146,79 @@ namespace UmcVolume
                 File.AppendAllText(FilePath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
             }
             catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- Start at sign-in (Task Scheduler)
+    // A per-user logon task instead of the HKCU Run key: Windows was seen skipping the Run entry
+    // at sign-in with no reason logged. No admin needed for a task that runs as yourself.
+    static class Startup
+    {
+        const string TaskName = "UmcVolume";
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        static int Schtasks(string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe", args)
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (var p = Process.Start(psi))
+                {
+                    string err = p.StandardError.ReadToEnd(); p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(15000);
+                    if (p.ExitCode != 0 && !args.StartsWith("/query")) Log.Write("schtasks " + args.Split(' ')[0] + " failed: " + err.Trim());
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception ex) { Log.Write("schtasks error: " + ex.Message); return -1; }
+        }
+
+        public static bool IsEnabled() { return Schtasks("/query /tn " + TaskName) == 0; }
+
+        public static bool HasLegacyRunEntry()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(TaskName) != null;
+        }
+
+        static void RemoveLegacyRunEntry()
+        {
+            try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue(TaskName, false); }
+            catch { }
+        }
+
+        public static bool Enable(string exePath)
+        {
+            string user = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+            Func<string, string> esc = System.Security.SecurityElement.Escape;
+            string xml =
+"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+"  <RegistrationInfo><Description>Starts UmcVolume when you sign in</Description></RegistrationInfo>\r\n" +
+"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + esc(user) + "</UserId></LogonTrigger></Triggers>\r\n" +
+"  <Principals><Principal id=\"Author\"><UserId>" + esc(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\r\n" +
+"  <Settings>\r\n" +
+"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+"    <Priority>4</Priority>\r\n" +
+"  </Settings>\r\n" +
+"  <Actions Context=\"Author\"><Exec><Command>" + esc(exePath) + "</Command></Exec></Actions>\r\n" +
+"</Task>\r\n";
+            string tmp = Path.Combine(Path.GetTempPath(), "UmcVolume-task.xml");
+            File.WriteAllText(tmp, xml, Encoding.Unicode);
+            bool ok = Schtasks("/create /tn " + TaskName + " /xml \"" + tmp + "\" /f") == 0;
+            try { File.Delete(tmp); } catch { }
+            if (ok) { RemoveLegacyRunEntry(); Log.Write("Start at sign-in: enabled (scheduled task)"); }
+            return ok;
+        }
+
+        public static void Disable()
+        {
+            if (IsEnabled()) Schtasks("/delete /tn " + TaskName + " /f");
+            RemoveLegacyRunEntry();
+            Log.Write("Start at sign-in: disabled");
         }
     }
 
@@ -617,7 +690,6 @@ namespace UmcVolume
 
     class App : ApplicationContext
     {
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         readonly Engine engine;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
@@ -647,7 +719,9 @@ namespace UmcVolume
             menu.Items.Add("Volume slider...", null, delegate { ShowPopup(); });
             menu.Items.Add("Open settings file", null, delegate { engine.S.Save(); Process.Start("notepad.exe", "\"" + State.FilePath + "\""); });
             startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
-            startupItem.Checked = IsStartup();
+            // 1.0/1.1 used the Run key, which Windows sometimes skips at sign-in: move to the task.
+            if (Startup.HasLegacyRunEntry()) Startup.Enable(Application.ExecutablePath);
+            startupItem.Checked = Startup.IsEnabled();
             menu.Items.Add(startupItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
@@ -722,19 +796,10 @@ namespace UmcVolume
             if (tray.Text != t) tray.Text = t;
         }
 
-        static bool IsStartup()
-        {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("UmcVolume") != null;
-        }
-
         void ToggleStartup()
         {
-            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-            {
-                if (IsStartup()) k.DeleteValue("UmcVolume", false);
-                else k.SetValue("UmcVolume", "\"" + Application.ExecutablePath + "\"");
-            }
-            startupItem.Checked = IsStartup();
+            if (Startup.IsEnabled()) Startup.Disable(); else Startup.Enable(Application.ExecutablePath);
+            startupItem.Checked = Startup.IsEnabled();
         }
 
         static Icon MakeIcon()
@@ -775,6 +840,12 @@ namespace UmcVolume
         [STAThread]
         static void Main(string[] args)
         {
+            // Installer/uninstaller hooks for the sign-in task.
+            if (Array.Exists(args, a => a.Equals("--enable-startup", StringComparison.OrdinalIgnoreCase)))
+            { Environment.ExitCode = Startup.Enable(Application.ExecutablePath) ? 0 : 1; return; }
+            if (Array.Exists(args, a => a.Equals("--disable-startup", StringComparison.OrdinalIgnoreCase)))
+            { Startup.Disable(); return; }
+
             if (Array.Exists(args, a => a.Equals("--exit", StringComparison.OrdinalIgnoreCase)))
             {
                 // Ask a running copy to close cleanly (restores app volumes), and wait until it has.

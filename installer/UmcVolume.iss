@@ -1,6 +1,6 @@
 ; Inno Setup 6 script - build with:  .\build.ps1 -Installer
 #define AppName "UmcVolume"
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 #define AppExe "UmcVolume.exe"
 
 [Setup]
@@ -40,15 +40,15 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
-[Registry]
-; Same value the tray menu's "Start with Windows" toggles.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; \
-    ValueData: """{app}\{#AppExe}"""; Flags: uninsdeletevalue; Tasks: startup
-
 [Run]
+; Start at sign-in uses a per-user scheduled task (same as the tray menu's "Start with Windows").
+; Versions before 1.2 used the HKCU Run key; these calls also remove that.
+Filename: "{app}\{#AppExe}"; Parameters: "--enable-startup"; Flags: runhidden waituntilterminated; Tasks: startup
+Filename: "{app}\{#AppExe}"; Parameters: "--disable-startup"; Flags: runhidden waituntilterminated; Tasks: not startup
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "{app}\{#AppExe}"; Parameters: "--disable-startup"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveStartup"
 ; Close the running copy cleanly so app volumes are restored.
 Filename: "{app}\{#AppExe}"; Parameters: "--exit"; Flags: runhidden waituntilterminated; RunOnceId: "ExitApp"
 
